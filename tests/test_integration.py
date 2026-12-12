@@ -291,8 +291,8 @@ def compare_SmartHubLocation(a: SmartHubLocation, b: SmartHubLocation):
 
 
 @pytest.mark.asyncio
-async def test_async_setup_entry_defaults_timezone_to_home_assistant(mock_hass):
-    """Entries without a timezone use Home Assistant's time zone, not GMT."""
+async def test_async_setup_entry_legacy_entry_preserves_gmt_timezone(mock_hass):
+    """Legacy entries without a timezone keep GMT so existing statistics stay aligned."""
     entry = MockConfigEntry(
         version=1,
         domain=DOMAIN,
@@ -313,4 +313,4 @@ async def test_async_setup_entry_defaults_timezone_to_home_assistant(mock_hass):
         mock_api_class.return_value.get_token = AsyncMock(return_value="token")
         mock_coordinator_cls.return_value.async_config_entry_first_refresh = AsyncMock()
         assert await async_setup_entry(mock_hass, entry) is True
-    assert mock_api_class.call_args.kwargs["timezone"] == "America/Chicago"
+    assert mock_api_class.call_args.kwargs["timezone"] == "GMT"

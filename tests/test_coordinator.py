@@ -7,7 +7,7 @@ from homeassistant.config_entries import ConfigEntry
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.smarthub import async_setup_entry
-from custom_components.smarthub.api import SmartHubAPI, SmartHubAPIError, SmartHubLocation
+from custom_components.smarthub.api import Aggregation, SmartHubAPI, SmartHubAPIError, SmartHubLocation
 from custom_components.smarthub.const import DOMAIN, ELECTRIC_SERVICE
 
 from custom_components.smarthub.sensor import SmartHubDataUpdateCoordinator
@@ -22,7 +22,7 @@ from homeassistant.components.recorder.statistics import (
     get_last_statistics,
     statistics_during_period,
 )
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from homeassistant.util import dt as dt_util
 
 
@@ -483,6 +483,129 @@ async def test_coordinator_first_run_reverse_meter_negative_values(
     assert stats["smarthub:smarthub_energy_sensor_daily_123456_11111"][1]["sum"] == 113.0
     assert stats["smarthub:smarthub_energy_return_sensor_daily_123456_11111"][0]["sum"] == 5
     assert stats["smarthub:smarthub_energy_return_sensor_daily_123456_11111"][1]["sum"] == 6
+
+
+def _hourly_usage_payload(start_epoch_ms: int, hours: int, kwh_per_hour: float = 10.0) -> dict:
+    return {
+        "data": {
+            "ELECTRIC": [
+                {
+                    "type": "USAGE",
+                    "meters": [
+                        {
+                            "meterNumber": "1ND91111111",
+                            "seriesId": "1ND91111111",
+                            "flowDirection": "FORWARD",
+                            "isNetMeter": False,
+                        }
+                    ],
+                    "series": [
+                        {
+                            "meterNumber": "1ND91111111",
+                            "name": "1ND91111111",
+                            "data": [
+                                {"x": start_epoch_ms + i * 3_600_000, "y": kwh_per_hour}
+                                for i in range(hours)
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("hours", "expected_sum"),
+    [
+        (9, 90.0),
+        (4, 40.0),
+    ],
+)
+async def test_upgrade_legacy_entry_with_existing_gmt_statistics(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hours: int,
+    expected_sum: float,
+) -> None:
+    """Legacy entries with existing GMT statistics keep GMT on upgrade without double-counting or failing."""
+    await hass.config.async_set_time_zone("America/Chicago")
+
+    legacy_entry = MockConfigEntry(
+        version=1,
+        domain=DOMAIN,
+        title="SmartHub Legacy",
+        data={
+            "email": "test@example.com",
+            "password": "testpass",
+            "account_id": "123456",
+            "host": "test.smarthub.coop",
+        },
+        unique_id="test@example.com_test.smarthub.coop_123456",
+    )
+    legacy_entry.add_to_hass(hass)
+
+    location = SmartHubLocation(
+        id="11111",
+        service=ELECTRIC_SERVICE,
+        description="test location",
+        provider="test provider",
+    )
+    start_epoch_ms = int(datetime(2026, 1, 15, tzinfo=timezone.utc).timestamp() * 1000)
+    raw_hourly = _hourly_usage_payload(start_epoch_ms, hours=hours, kwh_per_hour=10.0)
+    hourly_stat_id = "smarthub:smarthub_energy_sensor_123456_11111"
+
+    async def _fake_get_energy_data(
+        api_self: SmartHubAPI,
+        location: SmartHubLocation,
+        aggregation: Aggregation,
+        start_datetime=None,
+    ):
+        if aggregation == Aggregation.HOURLY:
+            return api_self.parse_usage(raw_hourly)
+        return {}
+
+    pre_upgrade_api = SmartHubAPI(
+        email="test@example.com",
+        password="testpass",
+        account_id="123456",
+        timezone="GMT",
+        mfa_totp="",
+        host="test.smarthub.coop",
+    )
+    with patch.object(
+        SmartHubAPI, "get_service_locations", AsyncMock(return_value=[location])
+    ), patch.object(
+        SmartHubAPI, "get_energy_data", autospec=True, side_effect=_fake_get_energy_data
+    ):
+        pre_coordinator = SmartHubDataUpdateCoordinator(
+            hass,
+            api=pre_upgrade_api,
+            update_interval=timedelta(minutes=360),
+            config_entry=legacy_entry,
+        )
+        await pre_coordinator._async_update_data()
+        await async_wait_recording_done(hass)
+
+    with patch.object(SmartHubAPI, "get_token", AsyncMock(return_value="token")), \
+            patch.object(SmartHubAPI, "get_service_locations", AsyncMock(return_value=[location])), \
+            patch.object(SmartHubAPI, "get_energy_data", autospec=True, side_effect=_fake_get_energy_data):
+        assert await hass.config_entries.async_setup(legacy_entry.entry_id) is True
+        await async_wait_recording_done(hass)
+
+    stats = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        dt_util.utc_from_timestamp(0),
+        None,
+        {hourly_stat_id},
+        "hour",
+        None,
+        {"state", "sum"},
+    )
+    assert len(stats[hourly_stat_id]) == hours
+    assert stats[hourly_stat_id][-1]["sum"] == expected_sum
+    assert legacy_entry.runtime_data.api.timezone == "GMT"
 
 
 async def async_wait_recording_done(hass) -> None:
