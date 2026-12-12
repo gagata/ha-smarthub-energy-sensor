@@ -80,6 +80,33 @@ def test_parse_usage_prefers_registers_over_net_series():
     assert [round(r["consumption"], 3) for r in parsed["USAGE_RETURN"]] == [0.6]
 
 
+@pytest.mark.parametrize("missing_register", ["FORWARD", "REVERSE"])
+@pytest.mark.parametrize("include_empty_series", [False, True], ids=["missing", "empty"])
+def test_parse_usage_falls_back_to_net_for_incomplete_registers(missing_register, include_empty_series):
+    api = SmartHubAPI(email="test@example.com", password="p", account_id="1", timezone="UTC", mfa_totp="",
+                      host="test.smarthub.coop")
+    series = [{"name": "Net", "data": [{"x": 1762218000000, "y": 0.3}, {"x": 1762221600000, "y": -0.2}]}]
+    for direction, value in [("FORWARD", 0.5), ("REVERSE", -0.4)]:
+        if direction != missing_register:
+            series.append({"name": direction, "data": [{"x": 1762218000000, "y": value}]})
+        elif include_empty_series:
+            series.append({"name": direction, "data": []})
+
+    parsed = api.parse_usage({"data": {"ELECTRIC": [{
+        "type": "USAGE",
+        "meters": [
+            {"seriesId": "Net", "flowDirection": "NET"},
+            {"seriesId": "FORWARD", "flowDirection": "FORWARD"},
+            {"seriesId": "REVERSE", "flowDirection": "REVERSE"},
+        ],
+        "series": series,
+    }]}})
+
+    assert parsed["meter_name"] == "Net"
+    assert [r["consumption"] for r in parsed["USAGE"]] == [0.3, 0]
+    assert [r["consumption"] for r in parsed["USAGE_RETURN"]] == [0, 0.2]
+
+
 def test_parse_usage_net_only_still_splits_by_sign():
     """Without a return register the NET series is still used for both directions."""
     api = SmartHubAPI(email="test@example.com", password="p", account_id="1", timezone="UTC", mfa_totp="",
