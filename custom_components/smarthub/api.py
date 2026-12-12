@@ -229,15 +229,20 @@ class SmartHubAPI:
                           _LOGGER.warning("Unknown flow direction in meter: %s", meter)
 
                     series = entry.get("series", [])
+                    use_net = bool(net_series)
+                    if use_net and forward_series and return_series:
+                        populated_series = {s.get("name") for s in series if s.get("data")}
+                        has_registers = forward_series in populated_series and return_series in populated_series
+                        use_net = net_series in populated_series and not has_registers
+                    primary_series = net_series if use_net else forward_series
+
                     for serie in series:
-                        if serie.get("name", "") == return_series:
+                        if not use_net and serie.get("name", "") == return_series:
                             usage_data = serie.get("data", [])
                             parsed_response["USAGE_RETURN"] = self.parse_usage_series(usage_data, ParseType.RETURN)
                             _LOGGER.debug("Parsed %d items for USAGE_RETURN history", len(parsed_response["USAGE_RETURN"]))
 
-                        # If there is a NetMeter, use that for both Return and Usage (as it combines both).
-                        # NOTE - there must always be a FORWARD or NET meter - or the "USAGE" is not being returned.
-                        if serie.get("name", "") == (net_series if net_series != "" else forward_series):
+                        if serie.get("name", "") == primary_series:
                             parsed_response[METER_NAME] = serie.get("name")
 
                             # Extract the last data point in the "data" array
@@ -245,7 +250,7 @@ class SmartHubAPI:
                             parsed_response["USAGE"] = self.parse_usage_series(usage_data)
                             _LOGGER.debug("Parsed %d items for USAGE history", len(parsed_response["USAGE"]))
 
-                            if net_series != "":
+                            if use_net:
                               parsed_response["USAGE_RETURN"] = self.parse_usage_series(usage_data, ParseType.NET)
                               _LOGGER.debug("Parsed %d items for USAGE_RETURN history", len(parsed_response["USAGE_RETURN"]))
                 else:
