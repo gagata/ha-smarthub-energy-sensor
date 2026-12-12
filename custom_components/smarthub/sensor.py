@@ -46,7 +46,9 @@ except ImportError:
 from .api import Aggregation, SmartHubAPI, SmartHubLocation
 from .exceptions import (
     SmartHubAuthenticationError,
+    SmartHubConnectionError,
     SmartHubError as SmartHubAPIError,
+    SmartHubTimeoutError,
 )
 from .const import (
     DOMAIN,
@@ -117,6 +119,9 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self) -> Dict[str, Any]:
         """Fetch data from the SmartHub API."""
+        first_day_of_current_month = datetime.now().replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
         try:
             _LOGGER.debug("Fetching data from SmartHub API")
 
@@ -134,21 +139,24 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
               await self._insert_statistics(location, Aggregation.DAILY)
 
               # Fetch monthly information for entity value
-              first_day_of_current_month = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
               data = await self.api.get_energy_data(location=location, start_datetime=first_day_of_current_month, aggregation=Aggregation.MONTHLY)
 
-              if data.get("USAGE", None) is None or len(data.get("USAGE", None)) == 0:
+              if not data or not data.get("USAGE"):
                   _LOGGER.warning("No data received from SmartHub API for location %s", location)
-                  # Keep the last good value instead of reporting 0 kWh for missing data.
-                  if self.data and location.id in self.data:
+                  if (
+                      self.data
+                      and location.id in self.data
+                      and self._is_current_billing_period(
+                          self.data[location.id], first_day_of_current_month
+                      )
+                  ):
                       entity_response[location.id] = self.data[location.id]
                       continue
                   entity_response[location.id] = {
                     ENERGY_SENSOR_KEY: 0, # no data - no energy usage for the entity.
                     ATTR_LAST_READING_TIME: first_day_of_current_month.replace(tzinfo=ZoneInfo(self.api.timezone)), # use the TZ from the entity so it has consistent formating like 2026-02-01T00:00:00-05:00
                     LOCATION_KEY: location,
-                    METER_NAME: data.get(METER_NAME, None)
+                    METER_NAME: data.get(METER_NAME, None) if data else None
                   }
                   continue
 
@@ -168,24 +176,50 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Authentication error fetching SmartHub data: %s", e)
             # For auth errors, we want to raise UpdateFailed to trigger retry
             # but also ensure the API will refresh authentication on next attempt
-            return self._keep_last_good(UpdateFailed(f"Authentication failed: {e}"), e)
+            raise UpdateFailed(f"Authentication failed: {e}") from e
+        except (SmartHubConnectionError, SmartHubTimeoutError, TimeoutError) as e:
+            _LOGGER.error("Transient error fetching data from SmartHub API: %s", e)
+            return self._keep_last_good(
+                UpdateFailed(f"Error communicating with SmartHub API: {e}"),
+                e,
+                first_day_of_current_month,
+            )
         except SmartHubAPIError as e:
             _LOGGER.error("Error fetching data from SmartHub API: %s", e)
-            return self._keep_last_good(UpdateFailed(f"Error communicating with SmartHub API: {e}"), e)
+            raise UpdateFailed(f"Error communicating with SmartHub API: {e}") from e
         except Exception as e:
             _LOGGER.exception("Unexpected error fetching SmartHub data: %s", e)
-            return self._keep_last_good(UpdateFailed(f"Unexpected error: {e}"), e)
+            raise UpdateFailed(f"Unexpected error: {e}") from e
 
-    def _keep_last_good(self, failure: UpdateFailed, cause: Exception) -> Dict[str, Any]:
-        """Keep showing the last good values through a transient failure.
+    def _is_current_billing_period(
+        self, reading: Dict[str, Any], period_start: datetime
+    ) -> bool:
+        """Return True if the cached reading belongs to the current billing period."""
+        reading_time = reading.get(ATTR_LAST_READING_TIME)
+        if not isinstance(reading_time, datetime):
+            return False
+        if reading_time.tzinfo is not None and isinstance(self.api.timezone, str):
+            reading_time = reading_time.astimezone(ZoneInfo(self.api.timezone))
+        return (reading_time.year, reading_time.month) == (
+            period_start.year,
+            period_start.month,
+        )
 
-        SmartHub publishes usage in batches (often once a day), so a failed poll does
-        not make the previous month-to-date value wrong; marking the entity unavailable
-        (or 0) only creates gaps and spikes in history. Without previous data (first
-        refresh) the failure is raised so Home Assistant retries the setup.
-        """
-        if self.data:
-            _LOGGER.warning("Keeping last SmartHub values after a failed update: %s", cause)
+    def _keep_last_good(
+        self,
+        failure: UpdateFailed,
+        cause: Exception,
+        period_start: datetime,
+    ) -> Dict[str, Any]:
+        """Keep showing the last good values through a transient failure."""
+        if self.data and all(
+            self._is_current_billing_period(reading, period_start)
+            for reading in self.data.values()
+        ):
+            _LOGGER.warning(
+                "Keeping last SmartHub values after a transient update failure: %s",
+                cause,
+            )
             return self.data
         raise failure from cause
 
