@@ -64,20 +64,28 @@ class SmartHubConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     data=user_input,
                 )
 
-        schema_values: dict[str, Any] | MappingProxyType[str, Any] = {}
-        if self.source == config_entries.SOURCE_RECONFIGURE:
-            schema_values = self._get_reconfigure_entry().data
-
         timezones = await self.hass.async_add_executor_job(
                 zoneinfo.available_timezones
             )
+
+        schema_values: dict[str, Any] | MappingProxyType[str, Any] = {}
+        if self.source == config_entries.SOURCE_RECONFIGURE:
+            schema_values = self._get_reconfigure_entry().data
+            default_timezone = schema_values.get(CONF_TIMEZONE) or "GMT"
+        else:
+            default_timezone = (
+                self.hass.config.time_zone
+                if self.hass.config.time_zone in timezones
+                else "GMT"
+            )
+
         schema = vol.Schema(
             {
                vol.Required(CONF_EMAIL): str,
                vol.Required(CONF_PASSWORD): str,
                vol.Required(CONF_ACCOUNT_ID): str,
                vol.Required(CONF_HOST): str,
-               vol.Required(CONF_TIMEZONE, default="GMT"): SelectSelector(
+               vol.Required(CONF_TIMEZONE, default=default_timezone): SelectSelector(
                 SelectSelectorConfig(
                   options=list(timezones), mode=SelectSelectorMode.DROPDOWN, sort=True
                 )
