@@ -413,47 +413,91 @@ class SmartHubAPI:
             "User-Agent": "HomeAssistant SmartHub Integration",
         }
 
-        payload = {
-          "password": self.password,
-          "userId": self.email,
-        }
+        max_totp_attempts = 2 if self.mfa_totp else 1
 
-        if self.mfa_totp != "":
-          totp = pyotp.TOTP(self.mfa_totp)
-          current_otp = totp.now()
-          payload["twoFactorCode"] = current_otp
+        for attempt in range(1, max_totp_attempts + 1):
+            payload = {
+                "password": self.password,
+                "userId": self.email,
+            }
 
-        _LOGGER.debug("Sending authentication request to: %s", auth_url)
+            if self.mfa_totp:
+                now_ts = datetime.now(timezone.utc).timestamp()
+                remaining = 30 - (now_ts % 30)
+                if remaining < 5:
+                    _LOGGER.debug(
+                        "TOTP window expiring in %.1fs, waiting for next window",
+                        remaining,
+                    )
+                    await asyncio.sleep(remaining + 1.0)
 
-        try:
-            session = await self._get_session()
-            async with session.post(auth_url, headers=headers, data=payload) as response:
-                _ = await response.text()
-                _LOGGER.debug("Auth response status: %s", response.status)
+                totp = pyotp.TOTP(self.mfa_totp)
+                current_otp = totp.now()
 
-                if response.status == 401:
-                    raise SmartHubAuthenticationError("Invalid credentials")
-                elif response.status != 200:
-                    raise SmartHubConnectionError(
-                        f"Authentication failed with HTTP status: {response.status}"
+                if getattr(self, "_last_totp_code", None) == current_otp:
+                    remaining = 30 - (datetime.now(timezone.utc).timestamp() % 30)
+                    _LOGGER.debug(
+                        "TOTP code already used in this window, waiting %.1fs for next window",
+                        remaining + 1.0,
+                    )
+                    await asyncio.sleep(remaining + 1.0)
+                    current_otp = totp.now()
+
+                self._last_totp_code = current_otp
+                payload["twoFactorCode"] = current_otp
+
+            _LOGGER.debug(
+                "Sending authentication request to: %s (attempt %d/%d)",
+                auth_url,
+                attempt,
+                max_totp_attempts,
+            )
+
+            try:
+                session = await self._get_session()
+                async with session.post(auth_url, headers=headers, data=payload) as response:
+                    _ = await response.text()
+                    _LOGGER.debug("Auth response status: %s", response.status)
+
+                    if response.status == 401:
+                        raise SmartHubAuthenticationError("Invalid credentials")
+                    elif response.status != 200:
+                        raise SmartHubConnectionError(
+                            f"Authentication failed with HTTP status: {response.status}"
+                        )
+
+                    try:
+                        response_json = await response.json()
+                    except Exception as e:
+                        raise SmartHubDataError(f"Invalid JSON response: {e}") from e
+
+                    self.token = response_json.get("authorizationToken")
+                    self.primary_username = response_json.get("primaryUsername", self.email)
+
+                    if self.token:
+                        _LOGGER.debug("Successfully retrieved authentication token")
+                        return self.token
+
+                    _LOGGER.debug(
+                        "Auth response missing authorizationToken: %s", response_json
                     )
 
-                try:
-                    response_json = await response.json()
-                except Exception as e:
-                    raise SmartHubDataError(f"Invalid JSON response: {e}") from e
+                    if self.mfa_totp and attempt < max_totp_attempts:
+                        remaining = 30 - (datetime.now(timezone.utc).timestamp() % 30)
+                        _LOGGER.warning(
+                            "No authorization token in response (possible TOTP replay/window expiry); "
+                            "waiting %.1fs for next TOTP window and retrying",
+                            remaining + 1.0,
+                        )
+                        await asyncio.sleep(remaining + 1.0)
+                        continue
 
-                self.token = response_json.get("authorizationToken")
-                self.primary_username = response_json.get("primaryUsername", self.email)
-
-                if not self.token:
                     raise SmartHubAuthenticationError("No authorization token in response")
 
-                _LOGGER.debug("Successfully retrieved authentication token")
-                return self.token
-
-        except ClientError as e:
-            raise SmartHubConnectionError(f"Connection error during authentication: {e}") from e
+            except ClientError as e:
+                raise SmartHubConnectionError(
+                    f"Connection error during authentication: {e}"
+                ) from e
 
     async def get_service_locations(self) -> List[SmartHubLocation]:
         """
@@ -620,4 +664,3 @@ class SmartHubAPI:
                     ) from e
 
         raise SmartHubAPIError(f"Failed to retrieve data after {MAX_RETRIES} attempts")
-
