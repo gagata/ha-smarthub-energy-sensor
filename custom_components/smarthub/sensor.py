@@ -60,6 +60,9 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+# Include the existing two-day overlap, while giving each completed window
+# one day of forward progress when hourly history is behind.
+_HOURLY_CATCH_UP_WINDOW = timedelta(days=3)
 
 
 async def async_setup_entry(
@@ -259,7 +262,22 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
             start_datetime = start_datetime - timedelta(days=2)
 
             _LOGGER.debug("Fetching %s statistics from %s", aggregation.label, start_datetime)
-            smarthub_data = await self.api.get_energy_data(location=location, start_datetime=start_datetime, aggregation=aggregation)
+            if aggregation == Aggregation.HOURLY:
+                # An unbounded catch-up request can stay PENDING on every refresh.
+                # Recorder's last imported hour determines the next window; an
+                # unavailable response leaves that checkpoint where it was.
+                smarthub_data = await self.api.get_energy_data(
+                    location=location,
+                    start_datetime=start_datetime,
+                    aggregation=aggregation,
+                    end_datetime=start_datetime + _HOURLY_CATCH_UP_WINDOW,
+                )
+            else:
+                smarthub_data = await self.api.get_energy_data(
+                    location=location,
+                    start_datetime=start_datetime,
+                    aggregation=aggregation,
+                )
 
             if not smarthub_data or not smarthub_data.get("USAGE"):
               _LOGGER.warning("No data received from SmartHub API for location %s to populate historical %s stats", location, aggregation.label)
