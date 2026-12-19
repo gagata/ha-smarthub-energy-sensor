@@ -478,10 +478,6 @@ class SmartHubAPI:
                         _LOGGER.debug("Successfully retrieved authentication token")
                         return self.token
 
-                    _LOGGER.debug(
-                        "Auth response missing authorizationToken: %s", response_json
-                    )
-
                     if self.mfa_totp and attempt < max_totp_attempts:
                         remaining = 30 - (datetime.now(timezone.utc).timestamp() % 30)
                         _LOGGER.warning(
