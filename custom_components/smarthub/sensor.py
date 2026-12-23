@@ -77,17 +77,15 @@ async def async_setup_entry(
     # Ensure that it is the smartHub coordinator
     assert type(coordinator) is SmartHubDataUpdateCoordinator
 
-    last_locations_consumption = coordinator.data.values()
-
     # Create sensor entities for each location
     entities = []
-    for last_consumption in last_locations_consumption:
+    for location in coordinator.locations:
       entities.append(
           SmartHubEnergySensor(
               coordinator=coordinator,
               config_entry=config_entry,
               config=config,
-              location=last_consumption.get(LOCATION_KEY),
+              location=location,
           )
       )
 
@@ -111,55 +109,55 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
             _LOGGER,
             name=f"{DOMAIN}_{config_entry.entry_id}",
             update_interval=update_interval,
+            config_entry=config_entry,
         )
         self.api = api
         self.account_id = config_entry.data.get('account_id','unknown')
+        self.locations: list[SmartHubLocation] = []
+        self._skip_next_login = False
+
+    async def async_load_locations(self) -> None:
+        """Load the list of locations, using the login made during setup."""
+        self.locations = await self.api.get_service_locations()
+        self._skip_next_login = True
 
     async def _async_update_data(self) -> Dict[str, Any]:
         """Fetch data from the SmartHub API."""
         try:
             _LOGGER.debug("Fetching data from SmartHub API")
 
-            # force a logout of the session
-            self.api.token = None
+            if self._skip_next_login:
+                # Setup has just logged in; a second login could reuse the same 2FA code.
+                self._skip_next_login = False
+            else:
+                # force a logout of the session
+                self.api.token = None
+                self.locations = await self.api.get_service_locations()
 
-            locations = await self.api.get_service_locations()
+            failed = 0
 
-            entity_response = {}
+            for location in self.locations:
+                try:
+                    result = await self._fetch_location(location)
+                except SmartHubAuthenticationError:
+                    raise
+                except Exception as e:  # one bad location must not stop the others
+                    _LOGGER.warning("Could not update location %s: %r", location, e)
+                    result = None
 
-            for location in locations:
-              # Because SmartHub provides historical usage/cost with delay of a
-              # number of hours we need to insert data into statistics.
-              await self._insert_statistics(location, Aggregation.HOURLY)
-              await self._insert_statistics(location, Aggregation.DAILY)
+                if result is None:
+                    # Keep the previous reading, if there is one.
+                    failed += 1
+                    continue
 
-              # Fetch monthly information for entity value
-              first_day_of_current_month = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                # Publish each location as it arrives, a full pass can take many minutes.
+                self.data = {**(self.data or {}), location.id: result}
+                self.async_update_listeners()
 
-              data = await self.api.get_energy_data(location=location, start_datetime=first_day_of_current_month, aggregation=Aggregation.MONTHLY)
+            if self.locations and failed == len(self.locations):
+                raise UpdateFailed("No location could be updated")
 
-              if data.get("USAGE", None) is None or len(data.get("USAGE", None)) == 0:
-                  _LOGGER.warning("No data received from SmartHub API for location %s", location)
-                  # Return previous data if available, otherwise empty dict
-                  entity_response[location.id] = {
-                    ENERGY_SENSOR_KEY: 0, # no data - no energy usage for the entity.
-                    ATTR_LAST_READING_TIME: first_day_of_current_month.replace(tzinfo=ZoneInfo(self.api.timezone)), # use the TZ from the entity so it has consistent formating like 2026-02-01T00:00:00-05:00
-                    LOCATION_KEY: location,
-                    METER_NAME: data.get(METER_NAME, None)
-                  }
-                  continue
-
-              last_reading = data.get("USAGE")[-1]
-              _LOGGER.debug("Successfully fetched data: %s for location: %s", last_reading, location)
-
-              entity_response[location.id] = {
-                ENERGY_SENSOR_KEY: last_reading['consumption'],
-                ATTR_LAST_READING_TIME: last_reading['reading_time'],
-                LOCATION_KEY: location,
-                METER_NAME: data.get(METER_NAME, None)
-              }
-
-            return entity_response
+            return self.data or {}
 
         except SmartHubAuthenticationError as e:
             _LOGGER.error("Authentication error fetching SmartHub data: %s", e)
@@ -169,10 +167,52 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
         except SmartHubAPIError as e:
             _LOGGER.error("Error fetching data from SmartHub API: %s", e)
             raise UpdateFailed(f"Error communicating with SmartHub API: {e}") from e
+        except UpdateFailed:
+            raise
         except Exception as e:
             _LOGGER.exception("Unexpected error fetching SmartHub data: %s", e)
             raise UpdateFailed(f"Unexpected error: {e}") from e
 
+
+    async def _fetch_location(self, location: SmartHubLocation) -> Optional[Dict[str, Any]]:
+        """Import statistics and return the current month, or None if it is not ready."""
+        # Because SmartHub provides historical usage/cost with delay of a
+        # number of hours we need to insert data into statistics.
+        for aggregation in (Aggregation.HOURLY, Aggregation.DAILY):
+            try:
+                await self._insert_statistics(location, aggregation)
+            except SmartHubAuthenticationError:
+                raise
+            except Exception as e:  # the monthly value may still be available
+                _LOGGER.warning("Could not import %s statistics for %s: %r", aggregation.label, location, e)
+
+        # Fetch monthly information for entity value
+        first_day_of_current_month = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+        data = await self.api.get_energy_data(location=location, start_datetime=first_day_of_current_month, aggregation=Aggregation.MONTHLY)
+
+        if data is None:
+            _LOGGER.warning("SmartHub did not finish the monthly report for location %s", location)
+            return None
+
+        if not data.get("USAGE"):
+            _LOGGER.warning("No data received from SmartHub API for location %s", location)
+            return {
+                ENERGY_SENSOR_KEY: 0, # no data - no energy usage for the entity.
+                ATTR_LAST_READING_TIME: first_day_of_current_month.replace(tzinfo=ZoneInfo(self.api.timezone)), # use the TZ from the entity so it has consistent formating like 2026-02-01T00:00:00-05:00
+                LOCATION_KEY: location,
+                METER_NAME: data.get(METER_NAME, None)
+            }
+
+        last_reading = data.get("USAGE")[-1]
+        _LOGGER.debug("Successfully fetched data: %s for location: %s", last_reading, location)
+
+        return {
+            ENERGY_SENSOR_KEY: last_reading['consumption'],
+            ATTR_LAST_READING_TIME: last_reading['reading_time'],
+            LOCATION_KEY: location,
+            METER_NAME: data.get(METER_NAME, None)
+        }
 
     # https://github.com/tronikos/opower/ was used as a model for how to populate
     # hourly metrics when access to realtime information is not possible via
@@ -181,6 +221,9 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
         """Retrieve energy usage data asynchronously with retry logic. Always backfills the data overwriting the history based on the collection window."""
         consumption_statistic_id = f"{DOMAIN}:smarthub_energy_sensor{aggregation.suffix}_{self.account_id}_{location.id}"
         return_statistic_id = f"{DOMAIN}:smarthub_energy_return_sensor{aggregation.suffix}_{self.account_id}_{location.id}"
+
+        account = location.account or self.account_id
+        location_name = location.label or f"{account} - {location.description}"
 
         consumption_unit_class = (
             EnergyConverter.UNIT_CLASS
@@ -191,7 +234,7 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
         consumption_metadata = StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
             has_sum=True,
-            name=f"{location.provider} SmartHub Energy {aggregation.label} Usage - {self.account_id} - {location.description}",
+            name=f"{location.provider} SmartHub Energy {aggregation.label} Usage - {location_name}",
             source=DOMAIN,
             statistic_id=consumption_statistic_id,
             unit_class=consumption_unit_class, # required in 2025.11
@@ -201,7 +244,7 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
         return_metadata = StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
             has_sum=True,
-            name=f"{location.provider} SmartHub Energy {aggregation.label} Return - {self.account_id} - {location.description}",
+            name=f"{location.provider} SmartHub Energy {aggregation.label} Return - {location_name}",
             source=DOMAIN,
             statistic_id=return_statistic_id,
             unit_class=consumption_unit_class, # required in 2025.11
@@ -225,6 +268,10 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
 
             # Load read data for use in populating statistics
             smarthub_data = await self.api.get_energy_data(location=location, aggregation=aggregation, start_datetime=start_datetime)
+
+            if not smarthub_data or not (smarthub_data.get("USAGE") or smarthub_data.get("USAGE_RETURN")):
+              _LOGGER.warning("No data received from SmartHub API for location %s for the initial %s import", location, aggregation.label)
+              return
         else:
             _LOGGER.debug("Checking if data migration is needed for %s...", aggregation.label)
             migrated = False
@@ -343,10 +390,11 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
                 )
             )
 
-        # If the location description is blank, use the meter name instead.
-        if location.description == "":
-          consumption_metadata["name"]=f"{location.provider} SmartHub Energy {aggregation.label} Usage - {self.account_id} - {smarthub_data.get(METER_NAME, None)}"
-          return_metadata["name"]=f"{location.provider} SmartHub Energy {aggregation.label} Return - {self.account_id} - {smarthub_data.get(METER_NAME, None)}"
+        # If the location has no label or description, use the meter name instead.
+        if not location.label and not location.description:
+          location_name = f"{account} - {smarthub_data.get(METER_NAME, None)}"
+          consumption_metadata["name"]=f"{location.provider} SmartHub Energy {aggregation.label} Usage - {location_name}"
+          return_metadata["name"]=f"{location.provider} SmartHub Energy {aggregation.label} Return - {location_name}"
 
         _LOGGER.info(
             "Adding %s statistics for %s",
@@ -392,9 +440,9 @@ class SmartHubEnergySensor(CoordinatorEntity, SensorEntity):
         self.location = location
 
         # Extract account info for naming
-        account_id = config.get("account_id", "Unknown")
+        account_id = location.account or config.get("account_id", "Unknown")
 
-        self._attr_name = f"{self.location.provider} SmartHub Energy Monthly Usage - {account_id} {self.location.description}"
+        self._attr_name = f"{self.location.provider} SmartHub Energy Monthly Usage - {location.label or f'{account_id} {location.description}'}"
 
         _LOGGER.debug("Initialized SmartHub energy sensor with unique_id: %s", self._attr_unique_id)
 
@@ -424,17 +472,17 @@ class SmartHubEnergySensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self) -> Dict[str, Any]:
         """Return additional state attributes."""
         attributes = {
-            ATTR_ACCOUNT_ID: self._config.get("account_id"),
+            ATTR_ACCOUNT_ID: self.location.account or self._config.get("account_id"),
             ATTR_LOCATION_ID: self.location.id,
         }
 
         # Add last reading time & meter name if available
         if self.coordinator.data:
-            last_reading = self.coordinator.data.get(self.location.id).get(ATTR_LAST_READING_TIME)
+            last_reading = self.coordinator.data.get(self.location.id, {}).get(ATTR_LAST_READING_TIME)
             if last_reading:
                 attributes[ATTR_LAST_READING_TIME] = last_reading
 
-            meter_name = self.coordinator.data.get(self.location.id).get(METER_NAME)
+            meter_name = self.coordinator.data.get(self.location.id, {}).get(METER_NAME)
             if meter_name:
                 attributes[METER_NAME] = meter_name
 
@@ -448,7 +496,8 @@ class SmartHubEnergySensor(CoordinatorEntity, SensorEntity):
 
         return {
             "identifiers": {(DOMAIN, self._config_entry.unique_id or self._config_entry.entry_id)},
-            "name": f"{self.location.provider} SmartHub Energy Monthly Usage ({account_id} - {self.location.description})",
+            # Every location shares this device, so it must not be named after one of them.
+            "name": "SmartHub" if self.location.label else f"{self.location.provider} SmartHub Energy Monthly Usage ({account_id} - {self.location.description})",
             "manufacturer": "SmartHub Coop",
             "model": "Energy Monitor",
             "configuration_url": f"https://{host}",

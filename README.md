@@ -95,6 +95,11 @@ Once configured, your SmartHub energy sensor will automatically appear in Home A
    Note: there will be multiple entries, 1 entity (monthly), and 2 Statistics (daily, hourly)- select one of the statistics which provide historical usage aligned with the your actual energy usage.
 4. The sensor will now provide data to your Energy Dashboard
 
+#### Multiple meters or accounts
+One login can cover several accounts and service locations. You only need to enter one of the account numbers, every active electric location on the login is added.
+
+When there is more than one location, the sensors and statistics are named after the customer (if they differ), service address and description that SmartHub reports. The first import runs in the background, and locations become available as their data arrives.
+
 #### Solar or Net Metering
 Different energy providers have different solar / net metering configurations. Your energy provider might provide data on how much energy you return to the grid, how much energy you consume, or a combination of both.
 
