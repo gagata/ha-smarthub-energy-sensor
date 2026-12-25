@@ -146,6 +146,42 @@ async def test_bad_and_slow_locations_are_isolated(hass):
     assert not c.last_update_success
 
 
+@pytest.mark.parametrize("empty", [{}, {"USAGE": []}])
+async def test_empty_report_keeps_last_reading(hass, empty):
+    """An empty report is neither a zero reading nor a failure, even for a single location."""
+    from datetime import timedelta
+    from custom_components.smarthub.sensor import SmartHubDataUpdateCoordinator
+    api = MagicMock(timezone="UTC", get_energy_data=AsyncMock(return_value=empty),
+                    get_service_locations=AsyncMock(return_value=[loc("1")]))
+    c = SmartHubDataUpdateCoordinator(hass, api, timedelta(hours=6), make_entry(hass))
+    await c.async_refresh()
+    assert c.last_update_success and c.data == {}
+    api.get_energy_data.return_value = usage(5)
+    await c.async_refresh()
+    before = c.data["1"]
+    api.get_energy_data.return_value = empty
+    await c.async_refresh()
+    assert c.last_update_success
+    assert c.data == {"1": before}
+
+
+async def test_removed_location_is_forgotten(hass):
+    """A location that is no longer returned loses its reading; a failing one keeps it."""
+    from datetime import timedelta
+    from custom_components.smarthub.sensor import SmartHubDataUpdateCoordinator, SmartHubEnergySensor
+    api = MagicMock(timezone="UTC", get_energy_data=AsyncMock(return_value=usage(5)),
+                    get_service_locations=AsyncMock(return_value=[loc("1"), loc("2")]))
+    entry = make_entry(hass)
+    c = SmartHubDataUpdateCoordinator(hass, api, timedelta(hours=6), entry)
+    await c.async_refresh()
+    sensors = [SmartHubEnergySensor(c, entry, entry.data, location) for location in c.locations]
+    assert [s.available for s in sensors] == [True, True]
+    api.get_service_locations.return_value = [loc("1")]
+    await c.async_refresh()
+    assert set(c.data) == {"1"}
+    assert [s.available for s in sensors] == [True, False]
+
+
 async def test_request_uses_location_account():
     api = client(); api.token = "t"
     done = {"status": "COMPLETE", "data": {"ELECTRIC": []}}

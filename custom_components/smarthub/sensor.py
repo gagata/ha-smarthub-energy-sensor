@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 from typing import Any, Dict, Optional
 
 from homeassistant.components.sensor import (
@@ -134,6 +133,10 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
                 self.api.token = None
                 self.locations = await self.api.get_service_locations()
 
+            # Forget locations that are no longer returned, so they do not keep an old reading.
+            current = {location.id for location in self.locations}
+            self.data = {id: reading for id, reading in (self.data or {}).items() if id in current}
+
             failed = 0
 
             for location in self.locations:
@@ -143,21 +146,21 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
                     raise
                 except Exception as e:  # one bad location must not stop the others
                     _LOGGER.warning("Could not update location %s: %r", location, e)
-                    result = None
-
-                if result is None:
-                    # Keep the previous reading, if there is one.
                     failed += 1
                     continue
 
+                if result is None:
+                    # Nothing reported yet, which is not a failure. Keep the previous reading, if any.
+                    continue
+
                 # Publish each location as it arrives, a full pass can take many minutes.
-                self.data = {**(self.data or {}), location.id: result}
+                self.data = {**self.data, location.id: result}
                 self.async_update_listeners()
 
             if self.locations and failed == len(self.locations):
                 raise UpdateFailed("No location could be updated")
 
-            return self.data or {}
+            return self.data
 
         except SmartHubAuthenticationError as e:
             _LOGGER.error("Authentication error fetching SmartHub data: %s", e)
@@ -175,7 +178,7 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
 
 
     async def _fetch_location(self, location: SmartHubLocation) -> Optional[Dict[str, Any]]:
-        """Import statistics and return the current month, or None if it is not ready."""
+        """Import statistics and return the current month, or None if it has no reading yet."""
         # Because SmartHub provides historical usage/cost with delay of a
         # number of hours we need to insert data into statistics.
         for aggregation in (Aggregation.HOURLY, Aggregation.DAILY):
@@ -192,17 +195,11 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
         data = await self.api.get_energy_data(location=location, start_datetime=first_day_of_current_month, aggregation=Aggregation.MONTHLY)
 
         if data is None:
-            _LOGGER.warning("SmartHub did not finish the monthly report for location %s", location)
-            return None
+            raise SmartHubAPIError("SmartHub did not finish the monthly report")
 
         if not data.get("USAGE"):
             _LOGGER.warning("No data received from SmartHub API for location %s", location)
-            return {
-                ENERGY_SENSOR_KEY: 0, # no data - no energy usage for the entity.
-                ATTR_LAST_READING_TIME: first_day_of_current_month.replace(tzinfo=ZoneInfo(self.api.timezone)), # use the TZ from the entity so it has consistent formating like 2026-02-01T00:00:00-05:00
-                LOCATION_KEY: location,
-                METER_NAME: data.get(METER_NAME, None)
-            }
+            return None
 
         last_reading = data.get("USAGE")[-1]
         _LOGGER.debug("Successfully fetched data: %s for location: %s", last_reading, location)
