@@ -11,10 +11,11 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryError
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 
 from .api import SmartHubAPI
 from .sensor import  SmartHubDataUpdateCoordinator
+from .exceptions import SmartHubConnectionError
 from .const import DOMAIN, DEFAULT_POLL_INTERVAL
 
 from datetime import timedelta
@@ -53,6 +54,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         await api.get_token()
         _LOGGER.info("Successfully connected to SmartHub API")
+    except (SmartHubConnectionError, TimeoutError) as e:
+        await api.close()
+        raise ConfigEntryNotReady(f"Cannot reach SmartHub: {e}") from e
     except Exception as e:
         _LOGGER.error("Failed to connect to SmartHub API: %s", e)
         await api.close()
@@ -65,11 +69,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         update_interval=timedelta(minutes=config.get("poll_interval", DEFAULT_POLL_INTERVAL)),
         config_entry=entry,
     )
-    await coordinator.async_config_entry_first_refresh()
+    try:
+        await coordinator.async_load_locations()
+    except Exception as e:
+        await api.close()
+        raise ConfigEntryNotReady(f"Cannot load SmartHub locations: {e}") from e
     entry.runtime_data = coordinator
 
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Reading every meter can take many minutes, which is longer than Home Assistant
+    # allows during startup, so do it in the background. Unloading cancels it.
+    entry.async_create_background_task(
+        hass, coordinator.async_refresh(), "smarthub first refresh"
+    )
 
     return True
 
@@ -80,6 +94,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
     if unload_ok:
+        api = None
         # Clean up API connection
         data = hass.data.get(DOMAIN,{}).get(entry.entry_id)
 

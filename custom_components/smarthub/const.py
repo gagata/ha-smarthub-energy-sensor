@@ -21,6 +21,7 @@ MAX_POLL_INTERVAL = 1440  # Maximum 24 hours
 DEFAULT_TIMEOUT = 30  # seconds
 MAX_RETRIES = 3
 RETRY_DELAY = 5  # seconds
+MAX_PENDING_POLLS = 12  # polls (RETRY_DELAY apart) while the utility prepares a report
 SESSION_TIMEOUT = 300  # 5 minutes - force session refresh
 HISTORICAL_IMPORT_DAYS = 90 # number of days for initial import
 

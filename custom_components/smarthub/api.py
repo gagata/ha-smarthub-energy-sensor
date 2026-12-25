@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any, Dict, Optional, List
@@ -14,6 +15,7 @@ import pyotp
 
 from .const import (
     DEFAULT_TIMEOUT,
+    MAX_PENDING_POLLS,
     MAX_RETRIES,
     RETRY_DELAY,
     SESSION_TIMEOUT,
@@ -86,12 +88,22 @@ class SmartHubLocation():
         service: str,
         description: str,
         provider: str,
+        account: Optional[str] = None,
+        customer: str = "",
+        address: str = "",
     )  -> None:
         """Initialize the SmartHubLocation."""
         self.id = id
         self.service = service
         self.description = description
         self.provider = provider
+        # One login can hold several accounts. Usage must be requested with the account
+        # the location is billed under, or the utility answers COMPLETE with no data.
+        self.account = account
+        self.customer = customer
+        self.address = address
+        # Readable name, only set when a login has several locations to tell apart.
+        self.label = ""
 
     def __str__(self):
         return f"[SmartHubLocation: '{self.id}' '{self.service}' '{self.description}']"
@@ -300,6 +312,7 @@ class SmartHubAPI:
           #  "services"
 
         locations = []
+        seen_ids = set()
         _LOGGER.debug(location_json)
 
         for entry in location_json:
@@ -331,6 +344,10 @@ class SmartHubAPI:
                 for serviceDescription in serviceDescriptions:
                   # for now only support electric service type
                   if any(service in [electric_service] for service in serviceDescription.get("services",[])):
+                    if locationID in seen_ids:
+                      continue # listed under more than one service key
+                    seen_ids.add(locationID)
+
                     # Try to find a good description
                     description = serviceDescription.get("description", "")
 
@@ -340,10 +357,43 @@ class SmartHubAPI:
                         service=ELECTRIC_SERVICE,
                         description=description,
                         provider=providerOrServiceDescription.get(electrical_provider,electrical_provider),
+                        account=str(entry["account"]) if entry.get("account") else None,
+                        customer=(entry.get("customerName") or "").strip(),
+                        address=self._street_address(serviceDescription.get("address")),
                       )
                     )
 
+        self._label_locations(locations)
         return locations
+
+    @staticmethod
+    def _street_address(address: Any) -> str:
+        """Return the street line of a service address."""
+        if isinstance(address, dict):
+            address = address.get("addr1")
+        return address.strip() if isinstance(address, str) else ""
+
+    @staticmethod
+    def _label_locations(locations: List[SmartHubLocation]) -> None:
+        """Give each location a distinct, readable label if there is more than one."""
+        if len(locations) < 2:
+            return
+
+        # The customer only helps when the login covers more than one.
+        show_customer = len({location.customer for location in locations}) > 1
+
+        for location in locations:
+            parts = [location.customer] if show_customer and location.customer else []
+            if location.address:
+                parts.append(location.address)
+            if location.description:
+                parts.append(location.description)
+            location.label = " - ".join(parts) or location.account or location.id
+
+        counts = Counter(location.label for location in locations)
+        for location in locations:
+            if counts[location.label] > 1:
+                location.label = f"{location.label} ({location.id})"
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Get or create an aiohttp session."""
@@ -533,7 +583,7 @@ class SmartHubAPI:
             "screen": "USAGE_EXPLORER",
             "includeDemand": False,
             "serviceLocationNumber": location.id,
-            "accountNumber": self.account_id,
+            "accountNumber": location.account or self.account_id,
             "industries": ["ELECTRIC"],
             "startDateTime": str(start_timestamp),
             "endDateTime": str(end_timestamp),
@@ -544,7 +594,9 @@ class SmartHubAPI:
         # Track if we've already tried refreshing the token
         token_refreshed = False
 
-        for attempt in range(1, MAX_RETRIES + 1):
+        connection_errors = 0
+
+        for attempt in range(1, MAX_PENDING_POLLS + 1):
             try:
                 # If token is unset - refresh auth
                 if not self.token:
@@ -590,7 +642,7 @@ class SmartHubAPI:
                     status = response_json.get("status")
                     if status == "PENDING":
                         _LOGGER.debug("Attempt %d: Status is PENDING, retrying...", attempt)
-                        if attempt < MAX_RETRIES:
+                        if attempt < MAX_PENDING_POLLS:
                             await asyncio.sleep(RETRY_DELAY)
                             continue
                         else:
@@ -606,8 +658,9 @@ class SmartHubAPI:
             except SmartHubAuthenticationError:
                 # Re-raise auth errors immediately
                 raise
-            except ClientError as e:
-                if attempt < MAX_RETRIES:
+            except (ClientError, TimeoutError) as e:
+                connection_errors += 1
+                if connection_errors < MAX_RETRIES:
                     _LOGGER.warning(
                         "Attempt %d failed with connection error: %s, retrying...",
                         attempt, e
@@ -619,5 +672,5 @@ class SmartHubAPI:
                         f"Connection failed after {MAX_RETRIES} attempts: {e}"
                     ) from e
 
-        raise SmartHubAPIError(f"Failed to retrieve data after {MAX_RETRIES} attempts")
+        raise SmartHubAPIError(f"Failed to retrieve data after {MAX_PENDING_POLLS} attempts")
 

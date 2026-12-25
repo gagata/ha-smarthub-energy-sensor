@@ -236,7 +236,9 @@ async def test_async_setup_entry_success(mock_hass, mock_config_entry):
 
         with patch("custom_components.smarthub.SmartHubDataUpdateCoordinator") as mock_coordinator_cls:
              mock_coordinator = mock_coordinator_cls.return_value
-             mock_coordinator.async_config_entry_first_refresh = AsyncMock()
+             mock_coordinator.async_load_locations = AsyncMock()
+             mock_coordinator.async_refresh = Mock()
+             mock_config_entry.async_create_background_task = Mock()
 
              # Configure mock_hass to support await
              mock_hass.config_entries.async_forward_entry_setups = AsyncMock()
